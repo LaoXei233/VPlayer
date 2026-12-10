@@ -13,12 +13,7 @@ import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.entity.BlockEntity;
-import net.neoforged.neoforge.network.PacketDistributor;
-
-import java.util.HashSet;
-import java.util.Set;
 
 /**
  * /vplay <url> 或 /vplay stop —— 对附近屏幕执行播放控制。
@@ -69,14 +64,8 @@ public final class VPlayCommand {
 
     private static void broadcast(ServerLevel level, BlockPos pos, String url, boolean loop, byte action) {
         ScreenGrid.Group group = ScreenGrid.groupFor(level, pos);
-        Set<ChunkPos> chunks = new HashSet<>();
-        for (BlockPos cell : group.cells()) {
-            chunks.add(new ChunkPos(cell));
-        }
         ScreenStatePayload payload = new ScreenStatePayload(pos, url, loop, action, 0f);
-        for (ChunkPos chunk : chunks) {
-            PacketDistributor.sendToPlayersTrackingChunk(level, chunk, payload);
-        }
+        ScreenControlPayload.broadcastToGroup(level, group, payload);
     }
 
     private static BlockPos findNearestScreen(ServerLevel level, BlockPos origin) {
