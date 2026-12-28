@@ -44,7 +44,7 @@
 | [`forge/1.21.11`](forge/1.21.11) | 1.21.11 | Forge 61.2.5 | 21 | ✅ 已实机验证 |
 
 每个版本目录里都有该版本单独的 **构建说明**（`构建说明*.md`），包含依赖版本、构建命令、
-已知坑与自检方法。
+已知坑。
 
 ## 构建
 
@@ -60,8 +60,8 @@
 
 产物在 `build/libs/`：
 
-- `vplayer-1.2.0.jar`：瘦 jar（只有模组自身代码/资源）
-- `vplayer-1.2.0-all.jar`：**可分发成品**，内含 Windows 64 位 FFmpeg 原生库（约 27 MB），
+- `vplayer-1.2.1.jar`：瘦 jar（只有模组自身代码/资源）
+- `vplayer-1.2.1-all.jar`：**可分发成品**，内含 Windows 64 位 FFmpeg 原生库（约 27 MB），
   直接丢进 `mods/` 即可
 
 > 各版本构建环境与坑见对应目录的构建说明，例如：
@@ -116,6 +116,8 @@ screenshots/        README 截图
 ## 许可
 
 [MIT](LICENSE)
+
+成品 jar 内含 FFmpeg 7.1（LGPL 3.0 或更新版本）与 JavaCPP（Apache 2.0），许可证见 jar 内的 `META-INF/licenses/`。
 
 ## 免责声明
 

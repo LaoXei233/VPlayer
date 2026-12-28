@@ -6,7 +6,7 @@ VPlayer —— Minecraft 1.21.1 / NeoForge 21.1.265 源码
   gradlew.bat build fatJar --no-daemon
 
 产物
-  build\libs\vplayer-1.2.0-all.jar（约 27MB，已内置 FFmpeg 原生库，可直接分发）
+  build\libs\vplayer-1.2.1-all.jar（约 27MB，已内置 FFmpeg 原生库，可直接分发）
 安装
   把 jar 放进 .minecraft\mods\
 

@@ -50,8 +50,6 @@ legacyForge {
             // 隔离测试实例目录（不碰用户游戏）
             gameDirectory = project.file('run-mctest')
             programArguments.addAll '--username', 'Dev', '--uid', '12345678-1234-1234-1234-123456789012'
-            // 自检实例自动进入预先准备好的平面世界
-            programArguments.addAll '--quickPlaySingleplayer', 'selftest'
             systemProperty 'forge.logging.markers', 'REGISTRIES'
         }
         server {

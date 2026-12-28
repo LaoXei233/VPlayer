@@ -1,0 +1,25 @@
+VPlayer - third-party software notice
+======================================
+
+VPlayer itself is licensed under the MIT License (see VPlayer-LICENSE.txt).
+
+This file bundles the following unmodified third-party components:
+
+1. FFmpeg 7.1 (shared libraries, org/bytedeco/ffmpeg/windows-x86_64/*.dll)
+   https://ffmpeg.org/
+   License: GNU Lesser General Public License, version 3 or later
+            (see FFmpeg-LGPL-3.0.txt, which supplements GPL-3.0.txt)
+   This software uses libraries from the FFmpeg project under the LGPLv3.
+   The libraries were built by the JavaCPP Presets project (version 7.1-1.5.11) without
+   the GPL-only and non-free options.
+   Source code and build scripts:
+     https://ffmpeg.org/releases/ffmpeg-7.1.tar.xz
+     https://github.com/bytedeco/javacpp-presets/tree/1.5.11/ffmpeg
+   The libraries are loaded dynamically from <game directory>/vplayer-natives and can be
+   replaced there with a compatible build of your own.
+
+2. JavaCPP 1.5.11 and JavaCPP Presets for FFmpeg 7.1-1.5.11 (org/bytedeco/**)
+   https://github.com/bytedeco/javacpp
+   https://github.com/bytedeco/javacpp-presets
+   License: Apache License, Version 2.0
+            https://www.apache.org/licenses/LICENSE-2.0
