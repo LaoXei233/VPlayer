@@ -7,7 +7,9 @@ import com.vplayer.VPlayerMod;
 import com.vplayer.block.ScreenBlock;
 import com.vplayer.block.ScreenBlockEntity;
 import com.vplayer.block.ScreenGrid;
+import com.vplayer.client.VPlayerNatives;
 import com.vplayer.client.media.VideoEngine;
+import com.vplayer.client.media.VideoSurface;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.SubmitNodeCollector;
@@ -17,7 +19,6 @@ import net.minecraft.client.renderer.feature.ModelFeatureRenderer;
 import net.minecraft.client.renderer.rendertype.RenderTypes;
 import net.minecraft.client.renderer.state.CameraRenderState;
 import net.minecraft.client.renderer.texture.DynamicTexture;
-import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
@@ -27,11 +28,13 @@ import org.joml.Quaternionf;
 import org.jspecify.annotations.Nullable;
 
 /**
- * 屏幕渲染器：完整方块（显示器造型），正面画视频（无光照，夜里也亮）。
+ * 屏幕渲染器：完整方块（显示器造型），正面画视频，夜里也亮。
  * 边框只画在整块大屏的外缘（按格子在组内的位置判断），保证拼接无缝隙。
- *
- * 1.21.11 渲染管线改为 extractRenderState / submitCustomGeometry，
- * 所有四边形在 submit 里通过自定义几何批次提交。
+ * <p>
+ * 1.21.11 的渲染分两步：extractRenderState 收集数据，submit 提交几何。
+ * <p>
+ * 使用原版画地图 / 文字的 {@link RenderTypes#text}：它不做实体的方向光计算，画面亮度就是视频本来的亮度。
+ * 1.0.0 用的是实体材质，会按"屏幕朝向与光源的夹角"把画面压暗。
  */
 public final class ScreenBlockRenderer implements BlockEntityRenderer<ScreenBlockEntity, ScreenRenderState> {
 
@@ -39,29 +42,22 @@ public final class ScreenBlockRenderer implements BlockEntityRenderer<ScreenBloc
             Identifier.fromNamespaceAndPath(VPlayerMod.MODID, "white");
     private static boolean whiteRegistered = false;
 
-    private static final float Z_FRONT = 0.5f;
-    private static final float Z_VIDEO = 0.5006f;
-
-    // 固定颜色（与 1.21.1 版渲染配色一致），0-255 整数
-    private static final int COLOR_BACK_R = 11, COLOR_BACK_G = 11, COLOR_BACK_B = 13;
-    private static final int COLOR_SIDE_R = 23, COLOR_SIDE_G = 23, COLOR_SIDE_B = 26;
-    private static final int COLOR_SCREEN_R = 9, COLOR_SCREEN_G = 13, COLOR_SCREEN_B = 22;
+    /** 屏面略微凸出方块表面，避免和贴在前面的方块重叠闪烁。 */
+    private static final float FRONT = 0.5006f;
+    private static final int BACK_COLOR = 0x0B0B0D;
+    private static final int SIDE_COLOR = 0x17171A;
+    private static final int OFF_COLOR = 0x090D16;
 
     public ScreenBlockRenderer(BlockEntityRendererProvider.Context context) {}
 
-    /** 纯白纹理（固定颜色的几何用它绘制，不能用视频纹理当底色）。 */
+    /** 纯白纹理（没有视频时画边框和关屏面用）。必须在渲染开始之前创建，由客户端刻调用。 */
     public static void ensureWhiteTexture() {
-        if (whiteRegistered) {
-            return;
-        }
-        try {
+        if (!whiteRegistered) {
             NativeImage img = new NativeImage(2, 2, false);
             img.fillRect(0, 0, 2, 2, 0xFFFFFFFF);
             Minecraft.getInstance().getTextureManager().register(WHITE_TEXTURE,
                     new DynamicTexture(() -> "VPlayer White", img));
             whiteRegistered = true;
-        } catch (Throwable t) {
-            VPlayerMod.LOGGER.error("[VPlayer] 白色纹理注册失败", t);
         }
     }
 
@@ -74,117 +70,100 @@ public final class ScreenBlockRenderer implements BlockEntityRenderer<ScreenBloc
     public void extractRenderState(ScreenBlockEntity be, ScreenRenderState state, float partialTick,
                                    Vec3 cameraPos, ModelFeatureRenderer.@Nullable CrumblingOverlay crumbling) {
         BlockEntityRenderer.super.extractRenderState(be, state, partialTick, cameraPos, crumbling);
-        state.valid = false;
-        if (be.getLevel() == null) {
+        state.group = null;
+        if (be.getLevel() == null || !(be.getBlockState().getBlock() instanceof ScreenBlock)) {
             return;
         }
-        BlockPos pos = be.getBlockPos();
-        Direction facing = be.getBlockState().getValue(ScreenBlock.FACING);
-        ScreenGrid.Group group;
-        try {
-            group = ScreenGrid.groupFor(be.getLevel(), pos);
-        } catch (Throwable t) {
-            return;
-        }
-        Identifier videoTex = VideoEngine.get().getTexture(group.master());
-
-        state.valid = true;
-        state.facing = facing;
-        state.hasVideo = videoTex != null;
-        state.videoTexture = videoTex;
-
-        int cu = group.cellU();
-        int cv = group.cellV();
-        ScreenGrid.VideoRect video = group.video();
-        state.cellU = cu;
-        state.cellV = cv;
-        state.videoOffsetU = video.offsetU();
-        state.videoOffsetV = video.offsetV();
-        state.videoWidth = Math.max(1, video.width());
-        state.videoHeight = Math.max(1, video.height());
-
-        int vu = cu - video.offsetU();
-        int vv = cv - video.offsetV();
-        state.showsVideo = state.hasVideo
-                && vu >= 0 && vv >= 0 && vu < video.width() && vv < video.height();
-
-        // 侧面/边框按"实际有没有相邻屏幕方块"判断：L 形、缺口、内部拐角也要正确封边
-        Direction uAxis = ScreenGrid.uAxis(facing);
-        Direction vAxis = ScreenGrid.vAxis(facing);
-        state.hasUminus = group.cells().contains(pos.relative(uAxis.getOpposite()));
-        state.hasUplus = group.cells().contains(pos.relative(uAxis));
-        state.hasVminus = group.cells().contains(pos.relative(vAxis.getOpposite()));
-        state.hasVplus = group.cells().contains(pos.relative(vAxis));
+        VPlayerNatives.preload();
+        VideoEngine engine = VideoEngine.get();
+        state.pos = be.getBlockPos();
+        state.group = ScreenGroups.get(be.getLevel(), state.pos);
+        state.texture = engine.getTexture(state.group.master());
+        state.surface = state.texture == null ? null : engine.getSurface(state.group.master());
     }
 
     @Override
     public void submit(ScreenRenderState state, PoseStack poseStack, SubmitNodeCollector collector,
                        CameraRenderState camera) {
-        if (!state.valid) {
-            return;
-        }
-        ensureWhiteTexture();
-        if (!whiteRegistered) {
+        if (state.group == null || !whiteRegistered) {
             return;
         }
         poseStack.pushPose();
         poseStack.translate(0.5, 0.5, 0.5);
-        poseStack.mulPose(facingRotation(state.facing));
-
-        // 固定颜色部分：纯白纹理 + 顶点色
-        collector.submitCustomGeometry(poseStack, RenderTypes.entityTranslucent(WHITE_TEXTURE),
-                (pose, vc) -> drawSolid(pose.pose(), vc, state));
-
-        if (state.showsVideo && state.videoTexture != null) {
-            // 每个方块只画自己那一块画面（UV 按格子在画面区域中的位置切分）
-            Identifier tex = state.videoTexture;
-            collector.submitCustomGeometry(poseStack, RenderTypes.entityTranslucent(tex),
-                    (pose, vc) -> drawVideo(pose.pose(), vc, state));
-        }
+        poseStack.mulPose(facingRotation(state.group.facing()));
+        // 边框和画面取自同一张纹理，整块大屏可以合并成一次绘制
+        collector.submitCustomGeometry(poseStack,
+                RenderTypes.text(state.surface == null ? WHITE_TEXTURE : state.texture),
+                (pose, vc) -> draw(new Quads(vc, pose.pose(), state.surface), state));
         poseStack.popPose();
     }
-
-    /** 背板、侧面、关屏面（固定颜色）。 */
-    private static void drawSolid(Matrix4f m, VertexConsumer vc, ScreenRenderState state) {
-        // 背板
-        xyQuad(vc, m, -0.5f, -0.5f, 0.5f, 0.5f, -0.5f,
-                COLOR_BACK_R, COLOR_BACK_G, COLOR_BACK_B);
-        // 侧面：只画在真正没有相邻屏幕方块的一侧（L 形/缺口的内拐角也能封住，不会透出里面）
-        if (!state.hasUminus) {
-            yzQuad(vc, m, -0.5f, -0.5f, 0.5f, 0.5f, -0.5f,
-                    COLOR_SIDE_R, COLOR_SIDE_G, COLOR_SIDE_B);
+    private static void draw(Quads q, ScreenRenderState state) {
+        ScreenGrid.Group group = state.group;
+        BlockPos pos = state.pos;
+        Direction facing = group.facing();
+        VideoSurface surface = state.surface;
+        // 侧面按"实际有没有相邻屏幕方块"判断：L 形、缺口、内部拐角也要正确封边
+        Direction u = ScreenGrid.uAxis(facing);
+        Direction v = ScreenGrid.vAxis(facing);
+        final float n = -0.5f;
+        final float p = 0.5f;
+        q.solid(BACK_COLOR, p, n, n, n, n, n, n, p, n, p, p, n);
+        if (!group.cells().contains(pos.relative(u.getOpposite()))) {
+            q.solid(SIDE_COLOR, n, n, n, n, n, FRONT, n, p, FRONT, n, p, n);
         }
-        if (!state.hasUplus) {
-            yzQuad(vc, m, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f,
-                    COLOR_SIDE_R, COLOR_SIDE_G, COLOR_SIDE_B);
+        if (!group.cells().contains(pos.relative(u))) {
+            q.solid(SIDE_COLOR, p, n, FRONT, p, n, n, p, p, n, p, p, FRONT);
         }
-        if (!state.hasVminus) {
-            xzQuad(vc, m, -0.5f, -0.5f, 0.5f, 0.5f, -0.5f,
-                    COLOR_SIDE_R, COLOR_SIDE_G, COLOR_SIDE_B);
+        if (!group.cells().contains(pos.relative(v.getOpposite()))) {
+            q.solid(SIDE_COLOR, n, n, n, p, n, n, p, n, FRONT, n, n, FRONT);
         }
-        if (!state.hasVplus) {
-            xzQuad(vc, m, -0.5f, -0.5f, 0.5f, 0.5f, 0.5f,
-                    COLOR_SIDE_R, COLOR_SIDE_G, COLOR_SIDE_B);
+        if (!group.cells().contains(pos.relative(v))) {
+            q.solid(SIDE_COLOR, n, p, FRONT, p, p, FRONT, p, p, n, n, p, n);
         }
-        if (!state.showsVideo) {
-            // 关屏 / 不在画面区域：深色屏面（和视频面同一 Z，交界处不会出现台阶亮线）
-            xyQuad(vc, m, -0.5f, -0.5f, 0.5f, 0.5f, Z_VIDEO,
-                    COLOR_SCREEN_R, COLOR_SCREEN_G, COLOR_SCREEN_B);
+        // 本格在"画面区域"中的位置；不在区域内的方块（凸出来的零散格）不显示画面
+        ScreenGrid.VideoRect video = group.video();
+        int col = group.cellU() - video.offsetU();
+        int row = group.cellV() - video.offsetV();
+        if (surface != null && col >= 0 && row >= 0 && col < video.width() && row < video.height()) {
+            float left = (float) col / video.width();
+            float right = (float) (col + 1) / video.width();
+            float bottom = 1 - (float) row / video.height();
+            float top = 1 - (float) (row + 1) / video.height();
+            q.vertex(n, n, FRONT, 0xFFFFFF, surface.u(left, bottom), surface.v(left, bottom));
+            q.vertex(p, n, FRONT, 0xFFFFFF, surface.u(right, bottom), surface.v(right, bottom));
+            q.vertex(p, p, FRONT, 0xFFFFFF, surface.u(right, top), surface.v(right, top));
+            q.vertex(n, p, FRONT, 0xFFFFFF, surface.u(left, top), surface.v(left, top));
+        } else {
+            q.solid(OFF_COLOR, n, n, FRONT, p, n, FRONT, p, p, FRONT, n, p, FRONT);
         }
     }
 
-    private static void drawVideo(Matrix4f m, VertexConsumer vc, ScreenRenderState state) {
-        int vu = state.cellU - state.videoOffsetU;
-        int vv = state.cellV - state.videoOffsetV;
-        float u0 = (float) vu / state.videoWidth;
-        float u1 = (float) (vu + 1) / state.videoWidth;
-        float v0 = (float) vv / state.videoHeight;
-        float v1 = (float) (vv + 1) / state.videoHeight;
-        videoQuad(vc, m, -0.5f, -0.5f, 0.5f, 0.5f, Z_VIDEO,
-                u0, u1, v0, v1,
-                255, 255, 255, 255);
+    /** 顶点输出。所有四边形从外面看都是逆时针，背对镜头的面会被自动剔除。 */
+    private record Quads(VertexConsumer vc, Matrix4f matrix, VideoSurface surface) {
+
+        void solid(int color, float x0, float y0, float z0, float x1, float y1, float z1,
+                   float x2, float y2, float z2, float x3, float y3, float z3) {
+            float u = surface == null ? 0.5f : surface.whiteU();
+            float v = surface == null ? 0.5f : surface.whiteV();
+            vertex(x0, y0, z0, color, u, v);
+            vertex(x1, y1, z1, color, u, v);
+            vertex(x2, y2, z2, color, u, v);
+            vertex(x3, y3, z3, color, u, v);
+        }
+
+        void vertex(float x, float y, float z, int color, float u, float v) {
+            vc.addVertex(matrix, x, y, z)
+                    .setColor(color >> 16 & 255, color >> 8 & 255, color & 255, 255)
+                    .setUv(u, v)
+                    .setLight(LightTexture.FULL_BRIGHT);
+        }
     }
 
+    /** 大屏常常离得很远观看，默认的 64 格会让屏幕一块一块地消失。 */
+    @Override
+    public int getViewDistance() {
+        return 160;
+    }
     /** 将默认朝向（正面 +Z、上方 +Y）旋转到指定朝向。 */
     private static Quaternionf facingRotation(Direction facing) {
         return switch (facing) {
@@ -195,50 +174,5 @@ public final class ScreenBlockRenderer implements BlockEntityRenderer<ScreenBloc
             case UP -> new Quaternionf().rotateX((float) (-Math.PI / 2));
             case DOWN -> new Quaternionf().rotateX((float) (Math.PI / 2));
         };
-    }
-
-    private static void vertex(VertexConsumer vc, Matrix4f m, float x, float y, float z,
-                               float u, float v, int r, int g, int b, int a) {
-        vc.addVertex(m, x, y, z)
-                .setColor(r, g, b, a)
-                .setUv(u, v)
-                .setOverlay(OverlayTexture.NO_OVERLAY)
-                .setLight(LightTexture.FULL_BRIGHT)
-                .setNormal(0, 0, 1);
-    }
-
-    private static void xyQuad(VertexConsumer vc, Matrix4f m, float x0, float y0, float x1, float y1, float z,
-                               int r, int g, int b) {
-        vertex(vc, m, x0, y0, z, 0, 0, r, g, b, 255);
-        vertex(vc, m, x1, y0, z, 1, 0, r, g, b, 255);
-        vertex(vc, m, x1, y1, z, 1, 1, r, g, b, 255);
-        vertex(vc, m, x0, y1, z, 0, 1, r, g, b, 255);
-    }
-
-    private static void xzQuad(VertexConsumer vc, Matrix4f m, float x0, float z0, float x1, float z1, float y,
-                               int r, int g, int b) {
-        vertex(vc, m, x0, y, z0, 0, 0, r, g, b, 255);
-        vertex(vc, m, x1, y, z0, 1, 0, r, g, b, 255);
-        vertex(vc, m, x1, y, z1, 1, 1, r, g, b, 255);
-        vertex(vc, m, x0, y, z1, 0, 1, r, g, b, 255);
-    }
-
-    private static void yzQuad(VertexConsumer vc, Matrix4f m, float y0, float z0, float y1, float z1, float x,
-                               int r, int g, int b) {
-        vertex(vc, m, x, y0, z0, 0, 0, r, g, b, 255);
-        vertex(vc, m, x, y1, z0, 1, 0, r, g, b, 255);
-        vertex(vc, m, x, y1, z1, 1, 1, r, g, b, 255);
-        vertex(vc, m, x, y0, z1, 0, 1, r, g, b, 255);
-    }
-
-    private static void videoQuad(VertexConsumer vc, Matrix4f m,
-                                  float x0, float y0, float x1, float y1, float z,
-                                  float u0, float u1, float v0, float v1,
-                                  int r, int g, int b, int a) {
-        // v 轴翻转：图像第一行显示在屏幕顶部（v0 = 视频底部，v1 = 视频顶部）
-        vertex(vc, m, x0, y0, z, u0, 1 - v0, r, g, b, a);
-        vertex(vc, m, x1, y0, z, u1, 1 - v0, r, g, b, a);
-        vertex(vc, m, x1, y1, z, u1, 1 - v1, r, g, b, a);
-        vertex(vc, m, x0, y1, z, u0, 1 - v1, r, g, b, a);
     }
 }

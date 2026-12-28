@@ -55,10 +55,12 @@ configurations {
 
 dependencies {
     minecraft "net.minecraftforge:forge:${forge_version}"
-    // 编译只需要 JavaCV/FFmpeg 的 Java 类；platform 工件（含全部平台原生库）只用于 fatJar 打包。
+    // 编译只需要 FFmpeg 的 Java 类；原生库只用于 fatJar 打包（只要 Windows 64 位，全平台包会多带 87 MB 安卓库）。
     // 注意：compileOnly 的依赖会进入 reobfJar 的 --lib 参数，用 platform 会让命令行超长（Windows 32K 限制）。
-    compileOnly 'org.bytedeco:javacv:1.5.11'
-    natives 'org.bytedeco:javacv-platform:1.5.11'
+    compileOnly 'org.bytedeco:ffmpeg:7.1-1.5.11'
+    natives 'org.bytedeco:ffmpeg:7.1-1.5.11'
+    natives 'org.bytedeco:ffmpeg:7.1-1.5.11:windows-x86_64'
+    natives 'org.bytedeco:javacpp:1.5.11:windows-x86_64'
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -75,9 +77,8 @@ jar {
 }
 
 // ---------------------------------------------------------------------------
-// 可分发 fatJar：模组本体（已 reobf 成 SRG 名） + JavaCV/FFmpeg 类与原生库。
-// 只保留 Windows 的 ffmpeg + javacpp（64 个 dll）；多余的 opencv/tesseract 等模块会导致
-// 原生库加载冲突，其它平台的原生库只会让 jar 变大，一并排除（与 1.21.1 成品保持一致）。
+// 可分发 fatJar：模组本体（已 reobf 成 SRG 名） + FFmpeg 类与原生库。
+// 只保留 Windows 的 ffmpeg + javacpp（64 个 dll）。
 // 注意：类必须只从 build/reobfJar/output.jar 取（已 reobf）；混入未 reobf 的类会在
 // 运行时抛 NoSuchFieldError / NoSuchMethodError。
 // ---------------------------------------------------------------------------
@@ -95,30 +96,14 @@ def fatJarTask = tasks.register('fatJar', Jar) {
 
     from({
         configurations.natives.filter {
-            it.name.contains('javacv') || it.name.contains('ffmpeg') || it.name.contains('javacpp') || it.name.contains('opencv')
+            it.name.contains('ffmpeg') || it.name.contains('javacpp')
         }.collect { zipTree(it) }
     }) {
-        exclude 'META-INF/MANIFEST.MF'
-        exclude 'META-INF/*.SF'
-        exclude 'META-INF/*.DSA'
-        exclude 'META-INF/*.RSA'
+        // 依赖里只有 FFmpeg 与 JavaCPP 的 Windows 64 位版本；清单、签名、模块描述、可执行文件都不需要
+        exclude 'META-INF/**'
         exclude '**/module-info.class'
-        exclude 'org/bytedeco/opencv/**'
         exclude '**/*.exe'
         exclude '**/*.bat'
-        exclude 'org/bytedeco/openblas/**'
-        exclude 'org/bytedeco/tesseract/**'
-        exclude 'org/bytedeco/leptonica/**'
-        exclude 'org/bytedeco/flycapture/**'
-        exclude 'org/bytedeco/libdc1394/**'
-        exclude 'org/bytedeco/libfreenect/**'
-        exclude 'org/bytedeco/libfreenect2/**'
-        exclude 'org/bytedeco/librealsense/**'
-        exclude 'org/bytedeco/librealsense2/**'
-        exclude 'org/bytedeco/videoinput/**'
-        exclude 'org/bytedeco/artoolkitplus/**'
-        exclude 'org/bytedeco/*/linux-*/*'
-        exclude 'org/bytedeco/*/macosx-*/*'
     }
 
     manifest {

@@ -6,10 +6,8 @@ import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 
 /**
@@ -18,7 +16,8 @@ import java.util.Set;
  */
 public final class ScreenGrid {
 
-    private static final int MAX_CELLS = 1024;
+    /** 单块大屏的方块数上限。超出后合并结果会取决于从哪一格算起，所以要大到正常搭建碰不到（128 x 128）。 */
+    private static final int MAX_CELLS = 16384;
 
     /** 面板平面上的 U 轴（渲染器局部 +X 方向在世界中的朝向）。 */
     public static Direction uAxis(Direction facing) {
@@ -41,8 +40,30 @@ public final class ScreenGrid {
         };
     }
 
+    /**
+     * 一整块大屏，以及某一格在其中的位置。
+     *
+     * @param min 所有方块的最小坐标；max 最大坐标（世界坐标，用来算玩家离屏幕多远）
+     */
     public record Group(BlockPos master, int width, int height, int cellU, int cellV,
-                        VideoRect video, boolean rectangle, Set<BlockPos> cells) {}
+                        VideoRect video, boolean rectangle, Set<BlockPos> cells,
+                        Direction facing, BlockPos min, BlockPos max, int minU, int minV) {
+
+        /** 同一块大屏里另一格的信息，不需要重新计算整组。 */
+        public Group at(BlockPos cell) {
+            return new Group(master, width, height,
+                    project(cell, uAxis(facing)) - minU, project(cell, vAxis(facing)) - minV,
+                    video, rectangle, cells, facing, min, max, minU, minV);
+        }
+
+        /** 某个位置到这块大屏最近一点的距离（格）。 */
+        public double distanceTo(double x, double y, double z) {
+            double dx = Math.max(Math.max(min.getX() - x, 0), x - (max.getX() + 1));
+            double dy = Math.max(Math.max(min.getY() - y, 0), y - (max.getY() + 1));
+            double dz = Math.max(Math.max(min.getZ() - z, 0), z - (max.getZ() + 1));
+            return Math.sqrt(dx * dx + dy * dy + dz * dz);
+        }
+    }
 
     /**
      * 画面实际显示的区域（相对整组外接矩形的格子坐标）。
@@ -68,8 +89,9 @@ public final class ScreenGrid {
     private static Set<BlockPos> collect(BlockGetter level, BlockPos pos, Direction facing) {
         Set<BlockPos> cells = new HashSet<>();
         Deque<BlockPos> queue = new ArrayDeque<>();
-        cells.add(pos);
-        queue.add(pos);
+        BlockPos start = pos.immutable();
+        cells.add(start);
+        queue.add(start);
         Direction u = uAxis(facing);
         Direction v = vAxis(facing);
         Direction[] neighbors = {u, u.getOpposite(), v, v.getOpposite()};
@@ -112,20 +134,25 @@ public final class ScreenGrid {
         int width = maxU - minU + 1;
         int height = maxV - minV + 1;
         boolean rectangle = width * height == cells.size();
-        BlockPos master = null;
+        // 主屏取最下面一行里最靠边的一格。必须只由形状决定：缺了左下角的屏幕如果随便挑一格，
+        // 从不同方块算出来的主屏可能不一样，部分方块就会找不到画面。
+        BlockPos master = pos;
+        BlockPos min = pos;
+        BlockPos max = pos;
         for (BlockPos cell : cells) {
-            if (project(cell, u) == minU && project(cell, v) == minV) {
+            int dv = project(cell, v) - project(master, v);
+            if (dv < 0 || dv == 0 && project(cell, u) < project(master, u)) {
                 master = cell;
-                break;
             }
-        }
-        if (master == null) {
-            master = cells.iterator().next();
+            min = new BlockPos(Math.min(min.getX(), cell.getX()), Math.min(min.getY(), cell.getY()),
+                    Math.min(min.getZ(), cell.getZ()));
+            max = new BlockPos(Math.max(max.getX(), cell.getX()), Math.max(max.getY(), cell.getY()),
+                    Math.max(max.getZ(), cell.getZ()));
         }
         return new Group(master, width, height,
                 project(pos, u) - minU, project(pos, v) - minV,
                 effectiveVideoRect(cells, u, v, minU, minV, maxU, maxV),
-                rectangle, java.util.Collections.unmodifiableSet(cells));
+                rectangle, java.util.Collections.unmodifiableSet(cells), facing, min, max, minU, minV);
     }
 
     /**
@@ -169,23 +196,17 @@ public final class ScreenGrid {
                     rightCount++;
                 }
             }
-            boolean trimmed = false;
-            // 只有"边界这一行/这一列上就孤零零一个方块"才剔除（多放一格）；成排的形状不裁剪
+            // 只有"边界这一行/这一列上就孤零零一个方块"才剔除（多放一格）；成排的形状不裁剪。
+            // 每次只剔除一条边再重新统计：同一个方块可能同时占着一行和一列，不能剔两次
             if (bottomCount == 1) {
                 loV++;
-                trimmed = true;
             } else if (topCount == 1) {
                 hiV--;
-                trimmed = true;
-            }
-            if (leftCount == 1) {
+            } else if (leftCount == 1) {
                 loU++;
-                trimmed = true;
             } else if (rightCount == 1) {
                 hiU--;
-                trimmed = true;
-            }
-            if (!trimmed) {
+            } else {
                 break;
             }
         }
@@ -203,7 +224,9 @@ public final class ScreenGrid {
     }
 
     private static Group single(BlockPos pos) {
-        return new Group(pos, 1, 1, 0, 0, new VideoRect(0, 0, 1, 1), false, Set.of(pos));
+        BlockPos p = pos.immutable();
+        return new Group(p, 1, 1, 0, 0, new VideoRect(0, 0, 1, 1), false, Set.of(p),
+                Direction.SOUTH, p, p, project(p, uAxis(Direction.SOUTH)), project(p, vAxis(Direction.SOUTH)));
     }
 
     private ScreenGrid() {}

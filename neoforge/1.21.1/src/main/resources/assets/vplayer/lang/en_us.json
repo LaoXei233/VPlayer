@@ -23,5 +23,20 @@
   "screen.vplayer.hint": "Supports local video files and http(s) streams (mp4 / m3u8 / rtsp ...)",
   "command.vplayer.none": "No screen found within 4 blocks",
   "command.vplayer.playing": "Now playing: %s",
-  "command.vplayer.stopped": "Playback stopped"
+  "command.vplayer.stopped": "Playback stopped",
+  "screen.vplayer.back10": "-10s",
+  "screen.vplayer.forward10": "+10s",
+  "screen.vplayer.error.natives": "Failed to load FFmpeg: %s",
+  "screen.vplayer.error.no_stream": "No playable video or audio found",
+  "screen.vplayer.error.forbidden": "Access denied, the link may have expired (%s)",
+  "screen.vplayer.error.not_found": "Link not found (%s)",
+  "screen.vplayer.error.not_media": "Not a media file. Use a direct video link, not a web page (%s)",
+  "screen.vplayer.error.network": "Network error: %s",
+  "screen.vplayer.error.file": "Cannot open file: %s",
+  "screen.vplayer.error.codec": "Unsupported codec: %s",
+  "screen.vplayer.error.audio": "Audio playback failed: %s",
+  "screen.vplayer.error.unknown": "Playback error: %s",
+  "screen.vplayer.error.scheme": "Unsupported address. Use an http(s) link or a local file path",
+  "screen.vplayer.error.unc": "For safety, only direct links or files like C:\\... can be played in multiplayer",
+  "screen.vplayer.error.send": "Failed to send: %s"
 }

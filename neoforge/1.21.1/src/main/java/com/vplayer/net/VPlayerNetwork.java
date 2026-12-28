@@ -1,6 +1,8 @@
 package com.vplayer.net;
 
+import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.bus.api.IEventBus;
+import net.neoforged.neoforge.network.PacketDistributor;
 import net.neoforged.neoforge.network.event.RegisterPayloadHandlersEvent;
 import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 
@@ -25,6 +27,10 @@ public final class VPlayerNetwork {
                 ScreenStatePayload.TYPE,
                 ScreenStatePayload.STREAM_CODEC,
                 ScreenStatePayload::handle);
+    }
+
+    public static void sendToPlayer(ServerPlayer player, ScreenStatePayload payload) {
+        PacketDistributor.sendToPlayer(player, payload);
     }
 
     private VPlayerNetwork() {}

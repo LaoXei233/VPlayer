@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="vplayer"
-version="1.0.0"
+version="${file.jarVersion}"
 displayName="VPlayer Video Player"
 authors="VPlayer Team"
 description='''In-game video player for Minecraft screens.
@@ -21,6 +21,6 @@ Supports any connected screen shape, per-screen audio range, speed and looping.'
 [[dependencies.vplayer]]
     modId="minecraft"
     mandatory=true
-    versionRange="[1.21.11,1.22,)"
+    versionRange="[1.21.11,1.22)"
     ordering="NONE"
     side="BOTH"

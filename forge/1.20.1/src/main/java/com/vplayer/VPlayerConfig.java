@@ -6,10 +6,10 @@ package com.vplayer;
 public final class VPlayerConfig {
 
     /** 视频帧渲染的最大宽度，超出会自动缩放。 */
-    public static final int MAX_VIDEO_WIDTH = 1280;
+    public static final int MAX_VIDEO_WIDTH = 1920;
 
     /** 视频帧渲染的最大高度，超出会自动缩放。 */
-    public static final int MAX_VIDEO_HEIGHT = 720;
+    public static final int MAX_VIDEO_HEIGHT = 1080;
 
     /** 默认音量（0.0 - 1.0）。 */
     public static final float DEFAULT_VOLUME = 1.0f;

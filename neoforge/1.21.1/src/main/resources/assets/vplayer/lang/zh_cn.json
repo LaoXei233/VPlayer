@@ -23,5 +23,20 @@
   "screen.vplayer.hint": "支持本地视频文件与 http(s) 网络流（mp4 / m3u8 / rtsp 等）",
   "command.vplayer.none": "附近 4 格内没有找到屏幕",
   "command.vplayer.playing": "正在播放: %s",
-  "command.vplayer.stopped": "播放已停止"
+  "command.vplayer.stopped": "播放已停止",
+  "screen.vplayer.back10": "-10秒",
+  "screen.vplayer.forward10": "+10秒",
+  "screen.vplayer.error.natives": "FFmpeg 加载失败: %s",
+  "screen.vplayer.error.no_stream": "没有找到可以播放的画面或声音",
+  "screen.vplayer.error.forbidden": "服务器拒绝访问，链接可能已过期，请重新获取 (%s)",
+  "screen.vplayer.error.not_found": "链接不存在 (%s)",
+  "screen.vplayer.error.not_media": "这个地址不是视频，请使用视频直链而不是网页地址 (%s)",
+  "screen.vplayer.error.network": "网络连接失败: %s",
+  "screen.vplayer.error.file": "无法打开文件: %s",
+  "screen.vplayer.error.codec": "不支持的视频编码: %s",
+  "screen.vplayer.error.audio": "声音播放失败: %s",
+  "screen.vplayer.error.unknown": "播放出错: %s",
+  "screen.vplayer.error.scheme": "不支持的地址类型，请使用 http(s) 直链或本地文件路径",
+  "screen.vplayer.error.unc": "为了安全，多人游戏中只能播放网络直链，或 盘符:\\ 开头的本地文件",
+  "screen.vplayer.error.send": "发送失败: %s"
 }

@@ -3,7 +3,9 @@ package com.vplayer.net;
 import com.vplayer.VPlayerMod;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.network.NetworkDirection;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.network.NetworkRegistry;
+import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.simple.SimpleChannel;
 
 /**
@@ -34,6 +36,10 @@ public final class VPlayerNetwork {
                 .decoder(ScreenStateMsg::decode)
                 .consumerMainThread(ScreenStateMsg::handle)
                 .add();
+    }
+
+    public static void sendToPlayer(ServerPlayer player, ScreenStateMsg payload) {
+        CHANNEL.send(PacketDistributor.PLAYER.with(() -> player), payload);
     }
 
     private VPlayerNetwork() {}

@@ -4,7 +4,6 @@ import com.mojang.serialization.MapCodec;
 import com.vplayer.client.screen.ScreenScreen;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
-import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.context.BlockPlaceContext;
@@ -48,9 +47,11 @@ public class ScreenBlock extends Block implements EntityBlock {
     @Override
     public @Nullable BlockState getStateForPlacement(BlockPlaceContext context) {
         // 若旁边已有屏幕方块，继承其朝向，保证手放的整块大屏朝向统一（合并为一块）
+        // 只看同一平面内的邻居：贴在屏幕正面 / 背面放的是另一块屏幕，按玩家朝向来
         for (Direction d : Direction.values()) {
             BlockState neighbor = context.getLevel().getBlockState(context.getClickedPos().relative(d));
-            if (neighbor.getBlock() instanceof ScreenBlock) {
+            if (neighbor.getBlock() instanceof ScreenBlock
+                    && neighbor.getValue(FACING).getAxis() != d.getAxis()) {
                 return this.defaultBlockState().setValue(FACING, neighbor.getValue(FACING));
             }
         }
@@ -96,23 +97,12 @@ public class ScreenBlock extends Block implements EntityBlock {
                 BlockState ns = level.getBlockState(next);
                 if (ns.getBlock() instanceof ScreenBlock && ns.getValue(FACING) == facing) {
                     if (level.getBlockEntity(next) instanceof ScreenBlockEntity other && !other.getUrl().isEmpty()) {
-                        be.setUrl(other.getUrl());
-                        be.setLoop(other.isLoop());
+                        be.setSource(other.getUrl(), other.isLoop());
+                        be.setAudioRange(other.getAudioRange());
                         break;
                     }
                 }
             }
         }
-    }
-
-    @Override
-    protected void neighborChanged(BlockState state, Level level, BlockPos pos, Block block, BlockPos fromPos,
-                                   boolean isMoving) {
-        super.neighborChanged(state, level, pos, block, fromPos, isMoving);
-        if (level.isClientSide) {
-            return;
-        }
-        // 结构变化时通知客户端重建合并信息
-        level.sendBlockUpdated(pos, state, state, Block.UPDATE_CLIENTS);
     }
 }

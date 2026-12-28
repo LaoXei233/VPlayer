@@ -21,6 +21,8 @@
 - **合成与掉落**：四角平滑石头 + 上中红石 + 下中红石灯 + 中间红绿蓝玻璃板，一次 4 个；
   挖掉方块掉回屏幕物品
 
+> 更新内容见 [CHANGELOG.md](CHANGELOG.md)
+
 ## 截图
 
 | | |
@@ -57,8 +59,8 @@
 
 产物在 `build/libs/`：
 
-- `vplayer-1.0.0.jar`：瘦 jar（只有模组自身代码/资源）
-- `vplayer-1.0.0-all.jar`：**可分发成品**，内含 Windows 版 FFmpeg/JavaCV 原生库（约 116 MB），
+- `vplayer-1.1.0.jar`：瘦 jar（只有模组自身代码/资源）
+- `vplayer-1.1.0-all.jar`：**可分发成品**，内含 Windows 64 位 FFmpeg 原生库（约 27 MB），
   直接丢进 `mods/` 即可
 
 > 各版本构建环境与坑见对应目录的构建说明，例如：
@@ -86,18 +88,20 @@ screenshots/        README 截图
 
 ## 已知问题
 
-- **准星靠近屏幕时画面会变暗**：已知渲染现象，暂未修复（所有版本相同）。
+- 只支持 Windows 64 位客户端（服务端不限系统）。
+- 视频由每个客户端各自播放，中途进入范围的玩家看不到已经在播的视频，需要有人重新点播放。
 - 1.21.11 的 `GuiGraphics.drawString(..., int color)` 文字颜色必须带 alpha（`0xFFRRGGBB`），
   否则完全不渲染；Forge 1.21.11 版已修（见其构建说明）。
 - 1.21.1 / 1.20.1 Forge 在部分环境（用自建启动脚本直接启动）下可能遇到 Forge 内部
   `LootModifierManager` 未初始化导致方块掉落崩溃；`forge/1.21.1` 带兼容修补，正常启动器一般不会触发。
-- 停止/切换视频时日志会出现 `InterruptedException: sleep interrupted`，是既有正常日志，不是崩溃。
 
 ## 实现说明
 
-- 视频解码/播放：**JavaCV + FFmpeg**（`org.bytedeco:javacv`），解码到动态纹理，按屏幕格子裁剪绘制
+- 视频播放：**FFmpeg**（`org.bytedeco:ffmpeg`）。读取、画面解码、声音输出各占一个线程（`MediaPlayer`），
+  游戏线程只负责把到点的画面整块上传到显卡，任何操作都不等待网络、解码或声卡
+- 音画同步：时钟跟随声卡实际播放位置；没有声音时按系统时间走
 - 音频：`javax.sound.sampled` 直接输出 PCM（支持倍速重采样与音量/距离衰减）
-- 渲染：1.20.1/1.21.1 用 `PoseStack` 直接绘制；**1.21.11 用新的 RenderState / `submitCustomGeometry` 渲染管线**
+- 渲染：使用不受方向光影响的文字 / 地图材质，亮度与视频一致；1.20.1/1.21.1 用 `PoseStack` 直接绘制；**1.21.11 用新的 RenderState / `submitCustomGeometry` 渲染管线**
 - 网络：NeoForge payload / Forge `SimpleChannel`（客户端控制 → 服务端广播状态）
 - 原生库：模组启动时把 jar 内当前平台的 FFmpeg dll 解压到 `<gameDir>/vplayer-natives/` 再加载
 
@@ -108,5 +112,5 @@ screenshots/        README 截图
 ## 免责声明
 
 本项目为独立开发的 Minecraft 模组，与 Mojang Studios / Microsoft 无关。
-仓库中不包含 Minecraft、Forge、NeoForge 的代码；运行时依赖的 JavaCV / FFmpeg 等第三方库
+仓库中不包含 Minecraft、Forge、NeoForge 的代码；运行时依赖的 JavaCPP / FFmpeg 等第三方库
 遵循其各自的许可证（详见各版本 `build.gradle` 中的依赖与对应项目主页）。

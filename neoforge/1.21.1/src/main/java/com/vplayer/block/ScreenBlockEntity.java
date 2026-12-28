@@ -29,27 +29,35 @@ public class ScreenBlockEntity extends BlockEntity {
         return url;
     }
 
-    public void setUrl(String url) {
-        this.url = url == null ? "" : url;
-        setChanged();
-    }
-
     public boolean isLoop() {
         return loop;
     }
 
-    public void setLoop(boolean loop) {
+    /** 设置视频地址与循环开关，返回内容是否有变化。 */
+    public boolean setSource(String url, boolean loop) {
+        String value = url == null ? "" : url;
+        if (value.equals(this.url) && loop == this.loop) {
+            return false;
+        }
+        this.url = value;
         this.loop = loop;
         setChanged();
+        return true;
     }
 
     public int getAudioRange() {
         return audioRange <= 0 ? VPlayerConfig.DEFAULT_AUDIO_RANGE : audioRange;
     }
 
-    public void setAudioRange(int audioRange) {
-        this.audioRange = Math.max(1, Math.min(VPlayerConfig.MAX_AUDIO_RANGE, audioRange));
+    /** 设置声音范围，返回内容是否有变化。 */
+    public boolean setAudioRange(int audioRange) {
+        int value = Math.max(1, Math.min(VPlayerConfig.MAX_AUDIO_RANGE, audioRange));
+        if (value == this.audioRange) {
+            return false;
+        }
+        this.audioRange = value;
         setChanged();
+        return true;
     }
 
     @Override

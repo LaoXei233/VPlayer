@@ -2,7 +2,9 @@ package com.vplayer.net;
 
 import com.vplayer.VPlayerMod;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.network.ChannelBuilder;
+import net.minecraftforge.network.PacketDistributor;
 import net.minecraftforge.network.SimpleChannel;
 
 /**
@@ -37,6 +39,10 @@ public final class VPlayerNetwork {
                 .add();
 
         CHANNEL.build();
+    }
+
+    public static void sendToPlayer(ServerPlayer player, ScreenStatePayload payload) {
+        CHANNEL.send(payload, PacketDistributor.PLAYER.with(player));
     }
 
     private VPlayerNetwork() {}

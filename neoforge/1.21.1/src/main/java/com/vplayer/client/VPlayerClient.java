@@ -30,7 +30,8 @@ import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.EntityRenderersEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
-import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
+import net.neoforged.neoforge.client.event.RenderFrameEvent;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -62,8 +63,19 @@ public final class VPlayerClient {
             SelfTest.tick(mc);
         }
 
+        /** 每个渲染帧开始前把到点的画面上传到显卡：画面帧率与游戏刻（每秒 20 次）脱钩。 */
         @SubscribeEvent
-        public static void onLoggingOut(PlayerEvent.PlayerLoggedOutEvent event) {
+        public static void onRenderFrame(RenderFrameEvent.Pre event) {
+            VideoEngine.get().frame();
+        }
+
+        /**
+         * 本机玩家离开世界 / 断开服务器 / 关闭游戏时停止播放。
+         * 注意不能用 PlayerLoggedOutEvent：那是服务端事件，连接别人的服务器时永远不会触发，
+         * 而自己开局域网时任何一个玩家退出都会触发。
+         */
+        @SubscribeEvent
+        public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
             VideoEngine.get().stopAll();
         }
     }
