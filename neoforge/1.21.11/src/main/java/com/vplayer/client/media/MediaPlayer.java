@@ -50,8 +50,22 @@ public final class MediaPlayer {
 
     public enum Phase {LOADING, PLAYING, ENDED, FAILED, CLOSED}
 
+    /** 大家共同遵守的播放进度（由服务器决定）。 */
+    @FunctionalInterface
+    public interface Timeline {
+        /**
+         * 此刻应该播到的位置（秒）。
+         *
+         * @param duration 视频长度，未知或直播为 0
+         * @return NaN 表示没法对齐（直播），正无穷表示已经播完了
+         */
+        double positionAt(double duration);
+    }
+
     private static final Logger LOGGER = LoggerFactory.getLogger("VPlayer");
 
+    /** 追赶时间线最多花多久：解码或网速实在跟不上就先播起来，不能一直黑着。 */
+    private static final long CHASE_NANOS = 10_000_000_000L;
     /** 转换好的画面最多缓存几帧（1080p 每帧约 8 MB）。 */
     private static final int FRAME_POOL = 4;
     /** 预读的压缩数据：时长与体积上限。 */
@@ -173,6 +187,10 @@ public final class MediaPlayer {
     private int serial = 0;
     private double seekTarget = Double.NaN;
     private double skipUntil = Double.NEGATIVE_INFINITY;
+    /** 起播前正在追赶的时间线：打开、解码花掉的时间也要算进去，出画面时正好和别人一致。 */
+    private Timeline chase = null;
+    private long chaseUntil = 0;
+    private boolean chaseFailed = false;
     private boolean showNextFrame = true;
     private boolean readEnd = false;
     private boolean videoEnd = false;
@@ -211,6 +229,8 @@ public final class MediaPlayer {
     private boolean skipDuplicates = false;
     /** 时长是按码率估算的（常见于没有索引的 mp3 / aac），不能用来判断有没有读完。 */
     private boolean durationGuessed = false;
+    /** 刚打开、还没有读过数据：本来就在开头，不需要跳转。 */
+    private boolean untouched = true;
     /** 时间戳中途跳变时的修正量（秒），画面与声音各一个。 */
     private boolean mayJump = false;
     private double videoOffset = 0;
@@ -268,7 +288,20 @@ public final class MediaPlayer {
             target = Math.min(target, Math.max(0, duration - 0.2));
         }
         synchronized (lock) {
+            chase = null;
             seekTarget = target;
+            lock.notifyAll();
+        }
+    }
+
+    /** 跳到时间线此刻所在的位置，并在起播前一直追着它走。可以在 {@link #start()} 之前调用。 */
+    public void follow(Timeline timeline) {
+        double at = timeline.positionAt(duration);
+        synchronized (lock) {
+            chase = timeline;
+            chaseUntil = 0;
+            chaseFailed = false;
+            seekTarget = Double.isFinite(at) ? Math.max(0, at) : 0;
             lock.notifyAll();
         }
     }
@@ -310,6 +343,15 @@ public final class MediaPlayer {
 
     // ------------------------------------------------------------------ 对外状态
 
+    /** 上一次 {@link #follow} 没能追上时间线（网速或解码跟不上）；读取后清除。 */
+    public boolean takeChaseFailed() {
+        synchronized (lock) {
+            boolean failed = chaseFailed;
+            chaseFailed = false;
+            return failed;
+        }
+    }
+
     public Phase phase() {
         return phase;
     }
@@ -323,7 +365,7 @@ public final class MediaPlayer {
     /** 正在缓冲（刚打开、跳转后、或网络断流）。 */
     public boolean isBuffering() {
         synchronized (lock) {
-            return priming;
+            return priming || !Double.isNaN(seekTarget);
         }
     }
 
@@ -435,6 +477,11 @@ public final class MediaPlayer {
         if (!priming || stopping) {
             return;
         }
+        double target = chaseTarget();
+        while (!ready.isEmpty() && ready.peek().pts < target - 0.25) {
+            spare.add(ready.poll()); // 等声音的时候时间线又往前走了，这些画面已经过时
+            lock.notifyAll();
+        }
         if (needVideo() && !videoEnd && ready.isEmpty()
                 || needAudio() && !audioEnd && Double.isNaN(audioReadyPts)) {
             return;
@@ -454,6 +501,11 @@ public final class MediaPlayer {
         } else {
             at = rebuffering ? audioReadyPts : Math.min(videoPts, audioReadyPts);
         }
+        if (target > at) {
+            at = target;
+            skipUntil = target; // 声音线程据此跳过已经过时的部分
+        }
+        chase = null;
         priming = false;
         rebuffering = false;
         clockSpeed = speed;
@@ -462,6 +514,27 @@ public final class MediaPlayer {
             phase = Phase.PLAYING;
         }
         lock.notifyAll();
+    }
+
+    /** 正在追赶的时间线此刻的位置；没有在追赶返回 NaN（与任何数比较都不成立）。 */
+    private double chaseTarget() {
+        if (chase == null || !priming || chaseUntil == 0) {
+            return Double.NaN;
+        }
+        if (System.nanoTime() > chaseUntil) {
+            LOGGER.info("[VPlayer] 追不上当前进度，先从 {}s 附近播放", String.format(Locale.ROOT, "%.1f", clockPts));
+            chase = null;
+            chaseFailed = true;
+            return Double.NaN;
+        }
+        double at = chase.positionAt(duration);
+        return Double.isInfinite(at) ? Double.NaN : at;
+    }
+
+    /** 早于这个位置的画面和声音不用播。 */
+    private double skipPoint() {
+        double target = chaseTarget();
+        return target > skipUntil ? target : skipUntil;
     }
 
     /** 网络断流：停住时钟，攒够数据再继续。 */
@@ -611,7 +684,7 @@ public final class MediaPlayer {
             o.put("user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
         } else {
-            o.put("user_agent", "VPlayer/1.1");
+            o.put("user_agent", "VPlayer/1.2");
         }
         // 网络 15 秒没有任何数据就放弃，不会无限期挂住（RTSP 不认 rw_timeout，要用它自己的 timeout）
         o.put("rw_timeout", "15000000");
@@ -759,7 +832,12 @@ public final class MediaPlayer {
                     if (stopping) {
                         return;
                     }
-                    target = seekTarget;
+                    target = nextSeek();
+                    if (Double.isInfinite(target)) {
+                        rebaseClock();
+                        phase = Phase.ENDED; // 刚打开就发现大家已经看完了
+                        return;
+                    }
                 }
                 if (!Double.isNaN(target)) {
                     seekInput(target);
@@ -782,6 +860,7 @@ public final class MediaPlayer {
                     }
                     return;
                 }
+                untouched = false;
                 int r = av_read_frame(input, packet);
                 if (r >= 0) {
                     packetsSinceReconnect++;
@@ -819,6 +898,24 @@ public final class MediaPlayer {
         } finally {
             av_packet_free(packet);
         }
+    }
+
+    /** 要跳转到哪里；没有跳转请求返回 NaN，时间线已经结束返回正无穷（调用者必须持有 lock）。 */
+    private double nextSeek() {
+        if (chase == null || Double.isNaN(seekTarget)) {
+            return seekTarget;
+        }
+        chaseUntil = System.nanoTime() + CHASE_NANOS; // 从这里算起：首次播放要先解压 FFmpeg，不能算在内
+        double at = chase.positionAt(duration);
+        if (Double.isNaN(at)) {
+            chase = null; // 直播没有统一的进度，从最新的地方看
+            seekTarget = Double.NaN;
+        } else if (untouched && at < 0.3) {
+            seekTarget = Double.NaN;
+        } else {
+            seekTarget = at;
+        }
+        return seekTarget;
     }
 
     /** 目前读到的位置（秒）。 */
@@ -929,6 +1026,7 @@ public final class MediaPlayer {
     }
 
     private void seekInput(double target) throws MediaException {
+        untouched = false;
         synchronized (lock) {
             resetForSeek(target);
             if (!Double.isNaN(seekTarget) && Math.abs(seekTarget - target) < 1e-9) {
@@ -1201,8 +1299,11 @@ public final class MediaPlayer {
                 return false;
             }
             decodedEnd = Math.max(decodedEnd, pts + length);
-            if (pts + length * 0.5 < skipUntil) {
-                return true; // 跳转后从关键帧解到目标位置，中间的不显示
+            double from = skipPoint();
+            if (pts + length * 0.5 < from) {
+                // 跳转后从关键帧解到目标位置，中间的不显示；离目标还远时连无人引用的帧也不用解
+                ctx.skip_frame(from - pts > Math.max(1.0, length * 40) ? AVDISCARD_NONREF : AVDISCARD_DEFAULT);
+                return true;
             }
             double late = clockRunning() ? now() - (pts + length) : 0;
             // 解码跟不上时跳过无人引用的帧，追上后恢复
@@ -1565,9 +1666,7 @@ public final class MediaPlayer {
                     return false;
                 }
                 decodedEnd = Math.max(decodedEnd, pts + (double) frames / rate);
-                if (pts < skipUntil) {
-                    done = (int) Math.min(frames, Math.round((skipUntil - pts) * rate));
-                }
+                done = skipped(pts, frames, rate, skipPoint());
                 if (done >= frames) {
                     return true;
                 }
@@ -1582,6 +1681,7 @@ public final class MediaPlayer {
                         return false;
                     }
                 }
+                done = Math.max(done, skipped(pts, frames, rate, skipUntil)); // 等待期间目标可能又往前走了
             }
             int piece = rate / 50; // 20 毫秒一段：暂停 / 停止 / 调音量都能很快生效
             while (done < frames) {
@@ -1623,6 +1723,11 @@ public final class MediaPlayer {
                 }
             }
             return true;
+        }
+
+        /** 这段声音里有多少个样本早于起播位置。 */
+        private static int skipped(double pts, int frames, int rate, double from) {
+            return pts < from ? (int) Math.min(frames, Math.round((from - pts) * rate)) : 0;
         }
 
         /** 等声卡把剩余的声音放完；返回 false 表示被打断。 */

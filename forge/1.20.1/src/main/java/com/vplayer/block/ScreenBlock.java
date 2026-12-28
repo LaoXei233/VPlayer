@@ -1,9 +1,11 @@
 package com.vplayer.block;
 
 import com.vplayer.client.screen.ScreenScreen;
+import com.vplayer.sync.Playbacks;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.item.context.BlockPlaceContext;
@@ -78,9 +80,10 @@ public class ScreenBlock extends Block implements EntityBlock {
     @Override
     public void onPlace(BlockState state, Level level, BlockPos pos, BlockState oldState, boolean movedByPiston) {
         super.onPlace(state, level, pos, oldState, movedByPiston);
-        if (level.isClientSide) {
+        if (!(level instanceof ServerLevel server)) {
             return;
         }
+        Playbacks.of(server).placed(server, pos, state);
         if (level.getBlockEntity(pos) instanceof ScreenBlockEntity be && be.getUrl().isEmpty()) {
             Direction facing = state.getValue(FACING);
             Direction u = ScreenGrid.uAxis(facing);

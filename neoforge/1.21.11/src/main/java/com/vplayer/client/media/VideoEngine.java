@@ -4,19 +4,27 @@ import com.vplayer.VPlayerConfig;
 import com.vplayer.VPlayerMod;
 import com.vplayer.block.ScreenBlockEntity;
 import com.vplayer.block.ScreenGrid;
+import com.vplayer.client.ClientNet;
 import com.vplayer.client.VPlayerNatives;
 import com.vplayer.client.render.ScreenGroups;
 import com.vplayer.net.ScreenControlPayload;
+import com.vplayer.sync.Playback;
+import com.vplayer.sync.PlaybackSync;
+import com.vplayer.sync.SyncClock;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -34,6 +42,17 @@ public final class VideoEngine {
 
     /** 屏幕多久没被画到就算"看不见"，看不见时不上传画面。 */
     private static final long UNSEEN_NANOS = 500_000_000L;
+    /** 离屏幕这么远（格）就看不见也听不见了，停止解码；走回来时按时间线接着放。两个值错开，避免在边界上反复开关。 */
+    private static final double SLEEP_DISTANCE = 176;
+    private static final double WAKE_DISTANCE = 164;
+    /** 向服务端汇报进度的间隔；开始播放 / 缓冲结束时会提前汇报。 */
+    private static final long REPORT_NANOS = 5_000_000_000L;
+    private static final long REPORT_SOON_NANOS = 1_000_000_000L;
+    /** 和大家相差多少秒才跳过去对齐。跳转要重新缓冲，小偏差不值得。 */
+    private static final double MAX_DRIFT = 1.0;
+    /** 两次对齐之间至少隔多久；一直对不齐（网速太慢等）就加倍，免得不停地跳。 */
+    private static final long FIX_NANOS = 10_000_000_000L;
+    private static final long FIX_NANOS_MAX = 120_000_000_000L;
 
     private static final VideoEngine INSTANCE = new VideoEngine();
     /** 还在运行的播放器，供游戏进程退出时统一静音。 */
@@ -45,12 +64,108 @@ public final class VideoEngine {
     }
 
     private final Map<BlockPos, Session> sessions = new LinkedHashMap<>();
+    /** 刚收到的方块数据里带着的播放，等这一刻的区块都到齐后再处理。 */
+    private final Map<Long, Pending> pending = new LinkedHashMap<>();
+    /** 玩家给每块屏幕调的音量：走远再回来、重新加入播放时要保持不变。 */
+    private final Map<Place, Float> volumes = new HashMap<>();
+    /** 同上，按播放编号记：大屏跨区块时先到的只是一小块，主屏位置还没定下来，靠编号才认得出。 */
+    private final Map<Long, Float> volumesById = new HashMap<>();
+
+    private record Place(ResourceKey<Level> dimension, BlockPos master) {}
+
+    private record Pending(Level level, String url, PlaybackSync sync, Set<BlockPos> cells) {}
 
     public static VideoEngine get() {
         return INSTANCE;
     }
 
-    /** 处理服务端广播（pos 为被操作的屏幕方块，自动解析到组合主屏）。 */
+    // ------------------------------------------------------------------ 与服务端同步
+
+    /** 处理服务端广播的操作，sync 是操作之后的时间线。 */
+    public void applyState(BlockPos pos, String url, boolean loop, byte action, float value, PlaybackSync sync) {
+        Level level = Minecraft.getInstance().level;
+        if (level == null || !(level.getBlockEntity(pos) instanceof ScreenBlockEntity)) {
+            return; // 区块还没到，时间线会随区块数据一起来
+        }
+        if (!sync.active()) {
+            apply(pos, url, loop, action, value);
+            return;
+        }
+        SyncClock.sample(sync.sent());
+        ScreenGrid.Group group = ScreenGrid.groupFor(level, pos);
+        session(group.master()).control(url, action, value, sync, group);
+    }
+
+    /** 服务端对进度汇报的答复，或时间线有变化时的通知。 */
+    public void onSync(PlaybackSync sync, boolean gone) {
+        SyncClock.sample(sync.sent());
+        for (Session session : sessions.values()) {
+            if (session.sync.id() == sync.id()) {
+                if (gone) {
+                    session.stop();
+                } else {
+                    session.adopt(sync);
+                    session.correct();
+                }
+                return;
+            }
+        }
+    }
+
+    /** 收到方块数据（玩家进入范围、区块重新加载时）：屏幕正在播放的话，稍后加入。 */
+    public void syncBlock(BlockPos pos, String url, boolean loop, String syncText) {
+        PlaybackSync sync = PlaybackSync.parse(syncText);
+        Level level = Minecraft.getInstance().level;
+        if (!sync.active() || level == null) {
+            syncUrl(pos, url, loop);
+            return;
+        }
+        SyncClock.sample(sync.sent());
+        Pending old = pending.get(sync.id());
+        Set<BlockPos> cells = old == null ? new HashSet<>() : old.cells;
+        cells.add(pos.immutable());
+        pending.put(sync.id(), new Pending(level, url, sync, cells));
+    }
+
+    private void joinPending(Level level) {
+        for (Pending p : pending.values()) {
+            ScreenGrid.Group best = null;
+            for (BlockPos cell : p.cells) {
+                if (p.level != level || best != null && best.cells().contains(cell)
+                        || !(level.getBlockEntity(cell) instanceof ScreenBlockEntity)) {
+                    continue;
+                }
+                ScreenGrid.Group group = ScreenGroups.get(level, cell);
+                if (best == null || group.isPreferredOver(best)) {
+                    best = group;
+                }
+            }
+            if (best != null) {
+                join(level, p, best);
+            }
+        }
+        pending.clear();
+    }
+
+    private void join(Level level, Pending p, ScreenGrid.Group group) {
+        for (Map.Entry<BlockPos, Session> e : sessions.entrySet()) {
+            Session session = e.getValue();
+            if (session.sync.id() == p.sync.id()) {
+                session.adopt(p.sync);
+                // 大屏跨好几个区块时是一块一块到的：先到的小块已经开始放了，更大的部分到了就搬过去
+                if (!e.getKey().equals(group.master()) && group.isPreferredOver(ScreenGroups.get(level, e.getKey()))) {
+                    move(e.getKey(), group.master());
+                }
+                return;
+            }
+        }
+        Session session = session(group.master());
+        if (session.sync.id() < p.sync.id()) {
+            session.join(p.url, p.sync, group);
+        }
+    }
+
+    /** 直接操作本机的播放，不经过服务端（pos 为被操作的屏幕方块，自动解析到组合主屏）。 */
     public void apply(BlockPos pos, String url, boolean loop, byte action, float value) {
         BlockPos key = resolveMaster(pos);
         if (key == null) {
@@ -77,7 +192,16 @@ public final class VideoEngine {
     }
 
     private Session session(BlockPos master) {
-        return sessions.computeIfAbsent(master, k -> new Session());
+        return sessions.computeIfAbsent(master, k -> {
+            Session session = new Session();
+            session.userVolume = savedVolume(session.level, master);
+            return session;
+        });
+    }
+
+    private float savedVolume(Level level, BlockPos master) {
+        return level == null ? VPlayerConfig.DEFAULT_VOLUME
+                : volumes.getOrDefault(new Place(level.dimension(), master), VPlayerConfig.DEFAULT_VOLUME);
     }
 
     /** 当前会话正在使用的地址（给界面回显用，避免地址框空掉后重贴地址导致重新加载）。 */
@@ -111,11 +235,16 @@ public final class VideoEngine {
 
     public float getVolume(BlockPos master) {
         Session session = sessions.get(master);
-        return session == null ? VPlayerConfig.DEFAULT_VOLUME : session.userVolume;
+        return session == null ? savedVolume(Minecraft.getInstance().level, master) : session.userVolume;
     }
 
     public void setVolume(BlockPos master, float volume) {
-        session(master).userVolume = Math.max(0.0f, Math.min(1.0f, volume));
+        Session session = session(master);
+        session.userVolume = Math.max(0.0f, Math.min(1.0f, volume));
+        volumes.put(new Place(session.level.dimension(), master.immutable()), session.userVolume);
+        if (session.sync.active()) {
+            volumesById.put(session.sync.id(), session.userVolume);
+        }
     }
 
     /** 渲染器取画面用的纹理；没有画面返回 null。 */
@@ -189,7 +318,7 @@ public final class VideoEngine {
     /** 每个客户端游戏刻调用：调整音量、清理失效会话。 */
     public void tick() {
         ScreenGroups.invalidate();
-        if (sessions.isEmpty()) {
+        if (sessions.isEmpty() && pending.isEmpty()) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -203,12 +332,20 @@ public final class VideoEngine {
             return true;
         });
         if (level == null) {
+            pending.clear();
             return;
         }
         followScreens(level);
-        Vec3 ear = mc.player == null ? null : mc.player.getEyePosition();
+        if (!pending.isEmpty()) {
+            joinPending(level);
+        }
+        Vec3 ear = Session.ear();
         float master = mc.options.getSoundSourceVolume(SoundSource.MASTER);
-        sessions.forEach((pos, session) -> session.updateVolume(ScreenGroups.get(level, pos), ear, master));
+        long now = System.nanoTime();
+        sessions.forEach((pos, session) -> {
+            session.updateVolume(ScreenGroups.get(level, pos), ear, master);
+            session.updateSync(now);
+        });
     }
 
     /**
@@ -218,22 +355,31 @@ public final class VideoEngine {
     private void followScreens(Level level) {
         for (BlockPos key : new ArrayList<>(sessions.keySet())) {
             Session session = sessions.get(key);
-            BlockPos master = level.getBlockEntity(key) instanceof ScreenBlockEntity
-                    ? ScreenGroups.get(level, key).master() : largestRemains(level, session.group);
+            ScreenGrid.Group current = level.getBlockEntity(key) instanceof ScreenBlockEntity
+                    ? ScreenGroups.get(level, key) : null;
+            // 变小了说明被拆掉了一部分，也可能断成了几块：画面留在最大的那块上，与服务端的选择一致
+            BlockPos master = current != null && (session.group == null
+                    || current.cells().size() >= session.group.cells().size())
+                    ? current.master() : largestRemains(level, session.group);
             if (key.equals(master)) {
                 continue;
             }
-            sessions.remove(key);
-            Session existing = master == null ? null : sessions.get(master);
-            if (master == null || existing != null && existing.state() != STATE_STOPPED) {
-                session.dispose(); // 屏幕没了，或者并入了另一块正在播放的屏幕
-                continue;
-            }
-            if (existing != null) {
-                existing.dispose();
-            }
-            sessions.put(master, session);
+            move(key, master);
         }
+    }
+
+    private void move(BlockPos from, BlockPos to) {
+        Session session = sessions.remove(from);
+        Session existing = to == null ? null : sessions.get(to);
+        // 屏幕没了，或者并入了另一块正在播放的屏幕：两块都在播时留下较新的，与服务端的选择一致
+        if (to == null || existing != null && existing.busy() && existing.sync.id() >= session.sync.id()) {
+            session.dispose();
+            return;
+        }
+        if (existing != null) {
+            existing.dispose();
+        }
+        sessions.put(to, session);
     }
 
     /** 主屏方块不在了：在原来那块大屏剩下的部分里，选最大的一块，返回它的主屏。 */
@@ -243,10 +389,7 @@ public final class VideoEngine {
             for (BlockPos cell : old.cells()) {
                 if (level.getBlockEntity(cell) instanceof ScreenBlockEntity) {
                     ScreenGrid.Group group = ScreenGroups.get(level, cell);
-                    // 一样大时按坐标选，保证每个玩家看到的结果相同
-                    if (best == null || group.cells().size() > best.cells().size()
-                            || group.cells().size() == best.cells().size()
-                            && group.master().compareTo(best.master()) < 0) {
+                    if (best == null || group.isPreferredOver(best)) {
                         best = group;
                     }
                 }
@@ -254,14 +397,19 @@ public final class VideoEngine {
         }
         return best == null ? null : best.master();
     }
+
     /** 停止一切播放并释放资源（离开世界时调用）。 */
     public void stopAll() {
         sessions.values().forEach(Session::dispose);
         sessions.clear();
+        pending.clear();
+        volumes.clear();
+        volumesById.clear();
+        SyncClock.reset();
     }
 
     /** 单块大屏的播放会话。 */
-    private static final class Session {
+    private static final class Session implements MediaPlayer.Timeline {
 
         private final Level level = Minecraft.getInstance().level;
         private MediaPlayer player = null;
@@ -280,6 +428,190 @@ public final class VideoEngine {
         private float userVolume = VPlayerConfig.DEFAULT_VOLUME;
         private float volume = 0;
         private int audioRange = VPlayerConfig.DEFAULT_AUDIO_RANGE;
+
+        /** 服务端的时间线；读取线程也会用到。没有经过服务端的播放是 NONE。 */
+        private volatile PlaybackSync sync = PlaybackSync.NONE;
+        /** 离得太远，暂时停止解码。 */
+        private boolean asleep = false;
+        private double distance = 0;
+        private boolean finalReported = false;
+        private long lastReport = 0;
+        private long nextReport = 0;
+        private long nextFix = 0;
+        private long fixInterval = FIX_NANOS;
+
+        // ---- 时间线
+
+        /** 现在应该播到哪里；循环播放时折算到视频长度以内。 */
+        @Override
+        public double positionAt(double duration) {
+            if (duration <= 0) {
+                return Double.NaN;
+            }
+            PlaybackSync s = sync;
+            double at = s.expected(SyncClock.serverNow());
+            if (at < duration) {
+                return at;
+            }
+            return s.loop() ? at % duration : Double.POSITIVE_INFINITY;
+        }
+
+        /** 执行服务端广播的操作。 */
+        private void control(String newUrl, byte action, float value, PlaybackSync next, ScreenGrid.Group at) {
+            if (next.id() < sync.id()) {
+                return;
+            }
+            boolean same = next.id() == sync.id();
+            boolean reopen = action == ScreenControlPayload.ACTION_PLAY || action == ScreenControlPayload.ACTION_SEEK;
+            if (!same || reopen && !busy()) {
+                join(newUrl, next, at); // 新的播放；或者自己这边已经播完 / 出错，重新加入
+                return;
+            }
+            adopt(next);
+            if (action == ScreenControlPayload.ACTION_SEEK && player != null) {
+                player.follow(this);
+            } else if (action == ScreenControlPayload.ACTION_RANGE) {
+                setAudioRange((int) value);
+            }
+        }
+
+        /** 按时间线加入一次播放。 */
+        private void join(String newUrl, PlaybackSync next, ScreenGrid.Group at) {
+            closePlayer();
+            url = MediaUrl.clean(newUrl);
+            sync = next;
+            loop = next.loop();
+            speed = next.speed();
+            group = at;
+            userVolume = INSTANCE.volumesById.getOrDefault(next.id(), userVolume);
+            nextFix = 0;
+            fixInterval = FIX_NANOS;
+            Vec3 ear = ear();
+            distance = ear == null ? 0 : at.distanceTo(ear.x, ear.y, ear.z);
+            asleep = distance > WAKE_DISTANCE;
+            if (asleep) {
+                releaseTexture();
+                urlProblem = null;
+            } else {
+                open();
+            }
+        }
+
+        /** 换上更新的时间线，过期的忽略。有人操作过的话，照着改变播放状态。 */
+        private void adopt(PlaybackSync next) {
+            if (next.id() != sync.id() || next.rev() < sync.rev() || next.rev() == sync.rev() && next.sent() < sync.sent()) {
+                return;
+            }
+            boolean changed = next.rev() > sync.rev();
+            sync = next;
+            if (!changed) {
+                return;
+            }
+            setLoop(next.loop());
+            setSpeed(next.speed());
+            nextReport = 0;
+            if (state() != STATE_STOPPED) {
+                if (next.paused()) {
+                    player.pause();
+                } else {
+                    player.resume();
+                }
+                if (Math.abs(drift()) > MAX_DRIFT) {
+                    player.follow(this);
+                }
+            }
+        }
+
+        /** 比大家快（正）或慢（负）多少秒；还在缓冲、直播等没法比较的情况返回 0。 */
+        private double drift() {
+            if (player == null || player.isBuffering()) {
+                return 0;
+            }
+            double length = player.duration();
+            double target = positionAt(length);
+            return Double.isFinite(target) ? Playback.wrap(player.position() - target, loop ? length : 0) : 0;
+        }
+
+        /** 核对进度，偏差太大就跳过去。只在刚收到服务端的答复时调用，保证对照的是最新的时间线。 */
+        private void correct() {
+            if (state() != STATE_PLAYING || !sync.running()) {
+                return;
+            }
+            long now = System.nanoTime();
+            double drift = drift();
+            if (Math.abs(drift) <= MAX_DRIFT) {
+                if (now > nextFix + FIX_NANOS_MAX) {
+                    fixInterval = FIX_NANOS;
+                }
+                return;
+            }
+            if (player.takeChaseFailed()) {
+                // 网速或电脑跟不上：再跳一次还是追不上，只会让他一直在缓冲
+                fixInterval = FIX_NANOS_MAX;
+                nextFix = now + fixInterval;
+            }
+            if (now < nextFix) {
+                return;
+            }
+            VPlayerMod.LOGGER.info("[VPlayer] 与其他人相差 {} 秒，重新对齐", String.format(Locale.ROOT, "%+.1f", drift));
+            nextFix = now + fixInterval;
+            fixInterval = Math.min(FIX_NANOS_MAX, fixInterval * 2);
+            player.follow(this);
+        }
+
+        /** 每个游戏刻：离得太远就停止解码，走近了接着放；按时汇报进度。 */
+        private void updateSync(long now) {
+            if (!sync.active()) {
+                return;
+            }
+            if (asleep) {
+                if (distance < WAKE_DISTANCE) {
+                    asleep = false;
+                    open();
+                }
+                return;
+            }
+            if (distance > SLEEP_DISTANCE && state() != STATE_STOPPED) {
+                asleep = true;
+                closePlayer();
+                releaseTexture();
+                return;
+            }
+            if (player == null) {
+                return;
+            }
+            MediaPlayer.Phase phase = player.phase();
+            if (phase == MediaPlayer.Phase.ENDED || phase == MediaPlayer.Phase.FAILED) {
+                if (!finalReported) {
+                    finalReported = true;
+                    report(phase == MediaPlayer.Phase.ENDED ? PlaybackSync.ENDED : PlaybackSync.FAILED);
+                }
+            } else if (state() != STATE_PLAYING) {
+                nextReport = lastReport + REPORT_SOON_NANOS; // 一恢复播放就汇报
+            } else if (now >= nextReport) {
+                lastReport = now;
+                nextReport = now + REPORT_NANOS;
+                report(PlaybackSync.PLAYING);
+            }
+        }
+
+        private void report(byte status) {
+            double position = player == null ? 0 : player.position();
+            double duration = player == null ? 0 : player.duration();
+            ClientNet.report(sync.id(), sync.rev(), status, position, duration, SyncClock.serverNow());
+        }
+
+        /** 正在播放（包括因为太远而暂时停止解码）。 */
+        private boolean busy() {
+            return asleep || state() != STATE_STOPPED;
+        }
+
+        private static Vec3 ear() {
+            Minecraft mc = Minecraft.getInstance();
+            return mc.player == null ? null : mc.player.getEyePosition();
+        }
+
+        // ---- 播放
 
         private int state() {
             if (player == null) {
@@ -306,19 +638,34 @@ public final class VideoEngine {
                 return;
             }
             closePlayer();
-            speed = 1.0; // 倍速不保存在服务端：每次重新播放都从 1 倍开始，后来的玩家才能和大家一致
+            speed = 1.0;
+            sync = PlaybackSync.NONE;
+            asleep = false;
             url = newUrl;
+            open();
+        }
+
+        private void open() {
             Minecraft mc = Minecraft.getInstance();
             boolean trusted = mc.getSingleplayerServer() != null && !mc.getSingleplayerServer().isPublished();
-            urlProblem = MediaUrl.problem(newUrl, trusted);
+            urlProblem = MediaUrl.problem(url, trusted);
             if (urlProblem != null) {
-                VPlayerMod.LOGGER.warn("[VPlayer] 已拒绝播放该地址: {}", newUrl);
+                VPlayerMod.LOGGER.warn("[VPlayer] 已拒绝播放该地址: {}", url);
                 releaseTexture();
                 return;
             }
-            player = new MediaPlayer(newUrl, loop, volume, speed,
+            player = new MediaPlayer(url, loop, volume, speed,
                     VPlayerConfig.MAX_VIDEO_WIDTH, VPlayerConfig.MAX_VIDEO_HEIGHT, VPlayerNatives::load);
             LIVE.add(player);
+            finalReported = false;
+            lastReport = nextReport = 0;
+            if (sync.active()) {
+                player.follow(this);
+                if (sync.paused()) {
+                    player.pause(); // 停在大家暂停的那一帧
+                }
+                report(PlaybackSync.LOADING);
+            }
             player.start();
         }
 
@@ -332,6 +679,7 @@ public final class VideoEngine {
             closePlayer();
             releaseTexture();
             urlProblem = null;
+            asleep = false;
         }
 
         private void seek(double seconds) {
@@ -377,8 +725,8 @@ public final class VideoEngine {
             if (level.getBlockEntity(group.master()) instanceof ScreenBlockEntity be) {
                 audioRange = be.getAudioRange();
             }
-            volume = userVolume * master
-                    * (ear == null ? 1 : distanceGain(group.distanceTo(ear.x, ear.y, ear.z), audioRange));
+            distance = ear == null ? 0 : group.distanceTo(ear.x, ear.y, ear.z);
+            volume = userVolume * master * distanceGain(distance, audioRange);
             if (player != null) {
                 player.setVolume(volume);
             }

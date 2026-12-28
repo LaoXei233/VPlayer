@@ -15,7 +15,8 @@ import net.minecraftforge.network.SimpleChannel;
  */
 public final class VPlayerNetwork {
 
-    private static final int PROTOCOL = 1;
+    /** 数据包格式变了就要改：版本不同的服务端和客户端会在连接时得到明确提示。 */
+    private static final int PROTOCOL = 2;
 
     public static final SimpleChannel CHANNEL = ChannelBuilder
             .named(ResourceLocation.fromNamespaceAndPath(VPlayerMod.MODID, "main"))
@@ -37,10 +38,22 @@ public final class VPlayerNetwork {
                 .consumerMainThread((msg, ctx) -> msg.handle(ctx))
                 .add();
 
+        CHANNEL.messageBuilder(ScreenReportMsg.class, id++)
+                .encoder(ScreenReportMsg::encode)
+                .decoder(ScreenReportMsg::decode)
+                .consumerMainThread((msg, ctx) -> msg.handle(ctx))
+                .add();
+
+        CHANNEL.messageBuilder(ScreenSyncMsg.class, id++)
+                .encoder(ScreenSyncMsg::encode)
+                .decoder(ScreenSyncMsg::decode)
+                .consumerMainThread((msg, ctx) -> msg.handle(ctx))
+                .add();
+
         CHANNEL.build();
     }
 
-    public static void sendToPlayer(ServerPlayer player, ScreenStateMsg payload) {
+    public static void sendToPlayer(ServerPlayer player, Object payload) {
         CHANNEL.send(payload, PacketDistributor.PLAYER.with(player));
     }
 

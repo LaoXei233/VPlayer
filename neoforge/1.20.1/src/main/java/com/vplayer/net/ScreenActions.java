@@ -3,16 +3,17 @@ package com.vplayer.net;
 import com.vplayer.VPlayerConfig;
 import com.vplayer.block.ScreenBlockEntity;
 import com.vplayer.block.ScreenGrid;
+import com.vplayer.client.media.MediaUrl;
+import com.vplayer.sync.Playback;
+import com.vplayer.sync.PlaybackSync;
+import com.vplayer.sync.Playbacks;
+import com.vplayer.sync.SyncClock;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 
-import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.Map;
-import java.util.Set;
 import java.util.WeakHashMap;
 
 /**
@@ -26,6 +27,8 @@ public final class ScreenActions {
 
     /** 每个玩家的操作额度；玩家对象被回收时自动清掉。只在服务端主线程访问。 */
     private static final Map<ServerPlayer, Budget> BUDGETS = new WeakHashMap<>();
+    /** 进度汇报的额度：正常每块屏幕 5 秒一条，走进有很多屏幕的地方会一次来一批。 */
+    private static final Map<ServerPlayer, Budget> REPORT_BUDGETS = new WeakHashMap<>();
 
     /** 处理玩家发来的控制请求。 */
     public static void handle(ServerPlayer player, ServerLevel level, ScreenControlMsg msg) {
@@ -34,23 +37,38 @@ public final class ScreenActions {
                 > MAX_DISTANCE * MAX_DISTANCE) {
             return;
         }
-        if (!BUDGETS.computeIfAbsent(player, p -> new Budget()).take(msg.action() == ScreenControlMsg.ACTION_PLAY ? 4 : 1)) {
+        if (!BUDGETS.computeIfAbsent(player, p -> new Budget(12, 4)).take(msg.action() == ScreenControlMsg.ACTION_PLAY ? 4 : 1)) {
             return;
         }
         apply(level, msg);
     }
 
+    /** 处理播放端的进度汇报。 */
+    public static void handle(ServerPlayer player, ServerLevel level, ScreenReportMsg msg) {
+        if (REPORT_BUDGETS.computeIfAbsent(player, p -> new Budget(60, 15)).take(1)) {
+            Playbacks.of(level).report(level, player, msg.id(), msg.rev(), msg.status(), msg.position(), msg.duration(),
+                    msg.at());
+        }
+    }
+
     /**
-     * 操作频率限制：平均每秒 4 点，最多攒 12 点；点播放花 4 点，其它操作花 1 点。
+     * 操作频率限制。控制按钮平均每秒 4 点，最多攒 12 点；点播放花 4 点，其它操作花 1 点。
      * 手点怎么都够用；防止有人用修改过的客户端刷包，让附近所有人不停地重新加载视频。
      */
     private static final class Budget {
-        private double points = 12;
+        private final double max;
+        private final double perSecond;
+        private double points;
         private long last = System.nanoTime();
+
+        Budget(double max, double perSecond) {
+            this.max = this.points = max;
+            this.perSecond = perSecond;
+        }
 
         boolean take(int cost) {
             long now = System.nanoTime();
-            points = Math.min(12, points + (now - last) / 1e9 * 4);
+            points = Math.min(max, points + (now - last) / 1e9 * perSecond);
             last = now;
             if (points < cost) {
                 return false;
@@ -68,8 +86,11 @@ public final class ScreenActions {
             return false;
         }
         ScreenGrid.Group group = ScreenGrid.groupFor(level, pos);
-        String url = msg.url().trim();
+        String url = MediaUrl.clean(msg.url());
         float value = msg.value();
+        long now = SyncClock.millis();
+        Playbacks playbacks = Playbacks.of(level);
+        Playback playback = playbacks.find(level, group);
         switch (msg.action()) {
             case ScreenControlMsg.ACTION_PLAY -> {
                 if (url.isEmpty()) {
@@ -77,22 +98,52 @@ public final class ScreenActions {
                 }
                 // 整块大屏的每一格都记住地址 / 循环：之后从任意一块打开界面都能看到地址、直接续播
                 forEachScreen(level, group, be -> be.setSource(url, msg.loop()));
+                if (playback != null && playback.url.equals(url)) {
+                    playback.resume(msg.loop(), now); // 同一个视频：暂停中就续播，正在播就什么都不变
+                } else {
+                    playback = playbacks.start(group, url, msg.loop());
+                }
             }
-            case ScreenControlMsg.ACTION_LOOP -> forEachScreen(level, group, be -> be.setSource(be.getUrl(), msg.loop()));
+            case ScreenControlMsg.ACTION_LOOP -> {
+                forEachScreen(level, group, be -> be.setSource(be.getUrl(), msg.loop()));
+                if (playback != null) {
+                    playback.setLoop(msg.loop(), now);
+                }
+            }
             case ScreenControlMsg.ACTION_RANGE -> {
                 int range = Math.max(1, Math.min(VPlayerConfig.MAX_AUDIO_RANGE, (int) value));
                 value = range;
                 forEachScreen(level, group, be -> be.setAudioRange(range));
             }
-            case ScreenControlMsg.ACTION_SEEK -> value = Math.max(0, value);
-            case ScreenControlMsg.ACTION_SPEED -> value = Math.max(0.25f, Math.min(4.0f, value));
-            case ScreenControlMsg.ACTION_PAUSE, ScreenControlMsg.ACTION_STOP -> {
+            case ScreenControlMsg.ACTION_SEEK -> {
+                value = Math.max(0, value);
+                if (playback != null) {
+                    value = (float) playback.seek(value, now);
+                }
+            }
+            case ScreenControlMsg.ACTION_SPEED -> {
+                value = Math.max(0.25f, Math.min(4.0f, value));
+                if (playback != null) {
+                    playback.setSpeed(value, now);
+                }
+            }
+            case ScreenControlMsg.ACTION_PAUSE -> {
+                if (playback != null) {
+                    playback.pause(now);
+                }
+            }
+            case ScreenControlMsg.ACTION_STOP -> {
+                if (playback != null) {
+                    playbacks.stop(playback);
+                    playback = null;
+                }
             }
             default -> {
                 return false;
             }
         }
-        broadcast(level, group, new ScreenStateMsg(pos, url, msg.loop(), msg.action(), value));
+        broadcast(level, group, new ScreenStateMsg(pos, playback == null ? url : playback.url, msg.loop(), msg.action(),
+                value, playback == null ? PlaybackSync.NONE : playback.sync(now)));
         return true;
     }
 
@@ -109,15 +160,7 @@ public final class ScreenActions {
 
     /** 每个能看到屏幕的玩家只发一次：大屏横跨多个区块时，逐区块广播会让同一个玩家重复收到。 */
     private static void broadcast(ServerLevel level, ScreenGrid.Group group, ScreenStateMsg payload) {
-        Set<ChunkPos> chunks = new HashSet<>();
-        for (BlockPos cell : group.cells()) {
-            chunks.add(new ChunkPos(cell.getX() >> 4, cell.getZ() >> 4));
-        }
-        Set<ServerPlayer> players = new LinkedHashSet<>();
-        for (ChunkPos chunk : chunks) {
-            players.addAll(level.getChunkSource().chunkMap.getPlayers(chunk, false));
-        }
-        for (ServerPlayer player : players) {
+        for (ServerPlayer player : Playbacks.watchers(level, Playbacks.chunksOf(group.cells()))) {
             VPlayerNetwork.sendToPlayer(player, payload);
         }
     }

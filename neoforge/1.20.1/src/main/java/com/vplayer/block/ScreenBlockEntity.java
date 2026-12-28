@@ -3,11 +3,13 @@ package com.vplayer.block;
 import com.vplayer.VPlayerConfig;
 import com.vplayer.client.media.VideoEngine;
 import com.vplayer.init.ModBlockEntities;
+import com.vplayer.sync.Playbacks;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -81,6 +83,9 @@ public class ScreenBlockEntity extends BlockEntity {
         tag.putString("url", url);
         tag.putBoolean("loop", loop);
         tag.putInt("audioRange", audioRange);
+        if (level instanceof ServerLevel server) {
+            tag.putString("sync", Playbacks.of(server).syncText(worldPosition));
+        }
         return tag;
     }
 
@@ -90,7 +95,7 @@ public class ScreenBlockEntity extends BlockEntity {
         this.loop = tag.getBoolean("loop");
         this.audioRange = tag.getInt("audioRange");
         if (this.level != null && this.level.isClientSide) {
-            VideoEngine.get().syncUrl(worldPosition, url, loop);
+            VideoEngine.get().syncBlock(worldPosition, url, loop, tag.getString("sync"));
         }
     }
 

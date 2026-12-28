@@ -56,6 +56,12 @@ public final class ScreenGrid {
                     video, rectangle, cells, facing, min, max, minU, minV);
         }
 
+        /** 大屏被拆成几块时画面留在哪一块：最大的；一样大时按坐标选，保证服务端和每个玩家选的都一样。 */
+        public boolean isPreferredOver(Group other) {
+            return cells.size() > other.cells.size()
+                    || cells.size() == other.cells.size() && master.compareTo(other.master) < 0;
+        }
+
         /** 某个位置到这块大屏最近一点的距离（格）。 */
         public double distanceTo(double x, double y, double z) {
             double dx = Math.max(Math.max(min.getX() - x, 0), x - (max.getX() + 1));

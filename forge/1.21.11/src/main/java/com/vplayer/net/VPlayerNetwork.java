@@ -15,7 +15,8 @@ import net.minecraftforge.network.SimpleChannel;
  */
 public final class VPlayerNetwork {
 
-    private static final int PROTOCOL = 1;
+    /** 数据包格式变了就要改：版本不同的服务端和客户端会在连接时得到明确提示。 */
+    private static final int PROTOCOL = 2;
 
     public static final SimpleChannel CHANNEL = ChannelBuilder
             .named(Identifier.fromNamespaceAndPath(VPlayerMod.MODID, "main"))
@@ -24,7 +25,7 @@ public final class VPlayerNetwork {
 
     private static int id = 0;
 
-    /** 在模组构造器里调用一次，注册两个消息类型。（通道对象本身在类加载时创建） */
+    /** 在模组构造器里调用一次，注册四个消息类型。（通道对象本身在类加载时创建） */
     public static void init0(net.minecraftforge.eventbus.api.bus.BusGroup modBusGroup) {
         CHANNEL.messageBuilder(ScreenControlPayload.class, id++)
                 .encoder(ScreenControlPayload::encode)
@@ -38,10 +39,22 @@ public final class VPlayerNetwork {
                 .consumerMainThread((msg, ctx) -> msg.handle(ctx))
                 .add();
 
+        CHANNEL.messageBuilder(ScreenReportPayload.class, id++)
+                .encoder(ScreenReportPayload::encode)
+                .decoder(ScreenReportPayload::decode)
+                .consumerMainThread((msg, ctx) -> msg.handle(ctx))
+                .add();
+
+        CHANNEL.messageBuilder(ScreenSyncPayload.class, id++)
+                .encoder(ScreenSyncPayload::encode)
+                .decoder(ScreenSyncPayload::decode)
+                .consumerMainThread((msg, ctx) -> msg.handle(ctx))
+                .add();
+
         CHANNEL.build();
     }
 
-    public static void sendToPlayer(ServerPlayer player, ScreenStatePayload payload) {
+    public static void sendToPlayer(ServerPlayer player, Object payload) {
         CHANNEL.send(payload, PacketDistributor.PLAYER.with(player));
     }
 

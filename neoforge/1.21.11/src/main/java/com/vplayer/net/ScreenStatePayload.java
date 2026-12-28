@@ -2,9 +2,9 @@ package com.vplayer.net;
 
 import com.vplayer.VPlayerMod;
 import com.vplayer.client.media.VideoEngine;
+import com.vplayer.sync.PlaybackSync;
 import net.minecraft.core.BlockPos;
-import net.minecraft.network.RegistryFriendlyByteBuf;
-import net.minecraft.network.codec.ByteBufCodecs;
+import net.minecraft.network.FriendlyByteBuf;
 import net.minecraft.network.codec.StreamCodec;
 import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
@@ -12,9 +12,9 @@ import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 
 /**
- * 服务端 -> 客户端：广播屏幕控制状态（播放/暂停/停止/进度/倍速/声音范围）。
+ * 服务端 -> 客户端：有人操作了屏幕（播放/暂停/停止/进度/倍速/声音范围），附带操作之后的时间线。
  */
-public record ScreenStatePayload(BlockPos pos, String url, boolean loop, byte action, float value)
+public record ScreenStatePayload(BlockPos pos, String url, boolean loop, byte action, float value, PlaybackSync sync)
         implements CustomPacketPayload {
 
     private static final int MAX_URL_LENGTH = 4096;
@@ -22,13 +22,8 @@ public record ScreenStatePayload(BlockPos pos, String url, boolean loop, byte ac
     public static final CustomPacketPayload.Type<ScreenStatePayload> TYPE =
             new CustomPacketPayload.Type<>(Identifier.fromNamespaceAndPath(VPlayerMod.MODID, "screen_state"));
 
-    public static final StreamCodec<RegistryFriendlyByteBuf, ScreenStatePayload> STREAM_CODEC = StreamCodec.composite(
-            BlockPos.STREAM_CODEC, ScreenStatePayload::pos,
-            ByteBufCodecs.STRING_UTF8, ScreenStatePayload::url,
-            ByteBufCodecs.BOOL, ScreenStatePayload::loop,
-            ByteBufCodecs.BYTE, ScreenStatePayload::action,
-            ByteBufCodecs.FLOAT, ScreenStatePayload::value,
-            ScreenStatePayload::new);
+    public static final StreamCodec<FriendlyByteBuf, ScreenStatePayload> STREAM_CODEC =
+            StreamCodec.ofMember(ScreenStatePayload::encode, ScreenStatePayload::decode);
 
     public ScreenStatePayload {
         if (url == null) {
@@ -39,6 +34,20 @@ public record ScreenStatePayload(BlockPos pos, String url, boolean loop, byte ac
         }
     }
 
+    public void encode(FriendlyByteBuf buf) {
+        buf.writeBlockPos(pos);
+        buf.writeUtf(url, MAX_URL_LENGTH);
+        buf.writeBoolean(loop);
+        buf.writeByte(action);
+        buf.writeFloat(value);
+        sync.write(buf);
+    }
+
+    public static ScreenStatePayload decode(FriendlyByteBuf buf) {
+        return new ScreenStatePayload(buf.readBlockPos(), buf.readUtf(MAX_URL_LENGTH), buf.readBoolean(), buf.readByte(),
+                buf.readFloat(), PlaybackSync.read(buf));
+    }
+
     @Override
     public Type<? extends CustomPacketPayload> type() {
         return TYPE;
@@ -46,7 +55,7 @@ public record ScreenStatePayload(BlockPos pos, String url, boolean loop, byte ac
 
     public static void handle(ScreenStatePayload msg, IPayloadContext context) {
         if (FMLEnvironment.getDist().isClient()) {
-            VideoEngine.get().apply(msg.pos(), msg.url(), msg.loop(), msg.action(), msg.value());
+            VideoEngine.get().applyState(msg.pos(), msg.url(), msg.loop(), msg.action(), msg.value(), msg.sync());
         }
     }
 }
